@@ -1268,6 +1268,23 @@ function renderTable(){
   $('prevPage').style.opacity=currentPage<=1?'.45':'1';$('nextPage').style.opacity=currentPage>=pages?'.45':'1';
 }
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function dashboardSelectedCompetence(){
+  const year=$('yearFilter')?.value||'all',month=$('monthFilter')?.value||'all';
+  if(year==='all'||month==='all')return '';
+  const numericMonth=Number(month);
+  if(!/^\d{4}$/.test(String(year))||!Number.isInteger(numericMonth)||numericMonth<1||numericMonth>12)return '';
+  return `${year}-${String(numericMonth).padStart(2,'0')}`;
+}
+function syncManagementCompetencesToDashboard(){
+  const period=dashboardSelectedCompetence();
+  if(!period)return;
+  let paymentChanged=false,dueChanged=false;
+  const paymentSelect=$('paymentPeriodSelect'),dueSelect=$('duePeriodSelect');
+  if(paymentSelect&&[...paymentSelect.options].some(option=>option.value===period)&&paymentSelect.value!==period){paymentSelect.value=period;paymentChanged=true;}
+  if(dueSelect&&[...dueSelect.options].some(option=>option.value===period)&&dueSelect.value!==period){dueSelect.value=period;dueChanged=true;}
+  if(paymentChanged)renderPaymentManagement();
+  if(dueChanged)renderDueManagement();
+}
 function refreshDashboard(){
   normalizeFinancePeriodMetadata();
   const paymentDataChanged=ensureExpensePaymentData();
@@ -1282,9 +1299,11 @@ function refreshDashboard(){
     $('projectionNotice').classList.add('hidden');
     $('coverageValue').textContent='—';$('coverageBar').style.width='0%';$('limitUsageDays').textContent='0 dias';$('limitUsageStart').textContent='Início do uso do limite: sem cronograma no período selecionado.';$('bankBalance').textContent='Não informado';$('bankPeriod').textContent='Nenhuma competência correspondente.';
     updateCharts([]);updateCardSummary([]);updateCardAudit([]);refreshCategoryFilter();renderTable();renderDueManagement();renderPaymentManagement();
+    syncManagementCompetencesToDashboard();
     return;
   }
   updateKpis(months);updateCharts(months);updateCardSummary(months);updateCardAudit(months);refreshCategoryFilter();renderTable();renderDueManagement();renderPaymentManagement();
+  syncManagementCompetencesToDashboard();
 }
 function setTheme(dark){document.documentElement.classList.toggle('dark',dark);$('themeIcon').textContent=dark?'☀':'☾';try{localStorage.setItem('financeTheme',dark?'dark':'light')}catch(e){};refreshDashboard();}
 function moneyFromCell(v){
@@ -2230,12 +2249,41 @@ function getCardClosingDate(m,cardTag,cardId=''){
   const legacy=normalizeCardName(cardTag||card?.name||'');
   return validIsoDate(dates[legacy])?dates[legacy]:'';
 }
-function resolveCardBillingPeriod(purchaseDate,cardTag,cardId=''){
-  if(!validIsoDate(purchaseDate))return '';
-  const candidates=financeData.map(month=>({period:month.period,closingDate:getCardClosingDate(month,cardTag,cardId)}))
-    .filter(item=>/^\d{4}-(0[1-9]|1[0-2])$/.test(item.period||'')&&validIsoDate(item.closingDate)&&item.closingDate>=purchaseDate)
+function resolveCardBillingDetails(purchaseDate,cardTag,cardId='',preferredPeriod=''){
+  if(!validIsoDate(purchaseDate))return null;
+  const validPeriod=period=>/^\d{4}-(0[1-9]|1[0-2])$/.test(period||'');
+  const periods=[...new Map((financeData||[]).filter(month=>validPeriod(month.period)).map(month=>[month.period,month])).values()];
+  const withClosing=periods.map(month=>({
+    period:month.period,
+    month,
+    closingDate:getCardClosingDate(month,cardTag,cardId),
+    dueDate:getCardDueDate(month,cardTag,cardId)
+  })).filter(item=>validIsoDate(item.closingDate)&&item.closingDate>=purchaseDate)
     .sort((a,b)=>a.closingDate.localeCompare(b.closingDate)||a.period.localeCompare(b.period));
-  return candidates[0]?.period||'';
+
+  // Regra principal: a primeira fatura cujo fechamento ainda não ocorreu na data da compra.
+  // Não pula para outro ciclo quando esse fechamento existe, mas o vencimento está faltando.
+  if(withClosing.length)return withClosing[0];
+
+  // Compatibilidade com cadastros que já possuem o vencimento da fatura, mas ainda
+  // não têm fechamento preenchido (ou quando a competência futura ainda não foi criada).
+  // Só aceita vencimentos posteriores à compra, evitando reutilizar uma data vencida.
+  const upcomingDue=periods.map(month=>({
+    period:month.period,
+    month,
+    closingDate:getCardClosingDate(month,cardTag,cardId),
+    dueDate:getCardDueDate(month,cardTag,cardId)
+  })).filter(item=>validIsoDate(item.dueDate)&&item.dueDate>=purchaseDate)
+    .sort((a,b)=>a.dueDate.localeCompare(b.dueDate)||a.period.localeCompare(b.period));
+  const preferred=upcomingDue.find(item=>item.period===preferredPeriod);
+  if(preferred)return preferred;
+  if(upcomingDue.length)return upcomingDue[0];
+
+  // Mantém a informação do ciclo encontrado mesmo que o vencimento ainda precise ser cadastrado.
+  return withClosing[0]||null;
+}
+function resolveCardBillingPeriod(purchaseDate,cardTag,cardId='',preferredPeriod=''){
+  return resolveCardBillingDetails(purchaseDate,cardTag,cardId,preferredPeriod)?.period||'';
 }
 function readStoredDueSettings(){try{return JSON.parse(localStorage.getItem(DUE_SETTINGS_KEY)||'{}')||{};}catch(e){return {};}}
 function migrateCardDueDateMap(map){
@@ -2336,18 +2384,23 @@ function updateEntryTypeFields(){
 }
 function updateEntryCardDueHint(){
   if(!$('entryCardDueDate'))return;
-  const card=getCreditCardById($('entryCard').value),purchaseDate=$('entryDate')?.value||'';
+  const card=getCreditCardById($('entryCard').value),purchaseDate=$('entryDate')?.value||'',preferredPeriod=$('entryMonth')?.value||'';
   updateEntryCardBrandFromSelection();
   if(!card||!validIsoDate(purchaseDate)){
     $('entryCardDueDate').value='';
     $('entryCardDueHint').textContent=!card?'Selecione o cartão e informe a data da compra para identificar a fatura.':'Informe a data da compra para calcular a fatura correspondente.';
     return;
   }
-  const billingPeriod=resolveCardBillingPeriod(purchaseDate,card.name,card.id),billingMonth=billingPeriod?editableMonth(billingPeriod):null;
-  if(!billingMonth){$('entryCardDueDate').value='';$('entryCardDueHint').textContent='Não há fechamento cadastrado em data igual ou posterior à compra. Cadastre o fechamento da fatura da competência correspondente em Gestão de Cartões de Crédito.';return;}
-  const closing=getCardClosingDate(billingMonth,card.name,card.id),due=getCardDueDate(billingMonth,card.name,card.id);
-  $('entryCardDueDate').value=due||'';
-  $('entryCardDueHint').textContent=`Compra direcionada para a fatura de ${entryMonthLabel(billingPeriod)}. Fechamento: ${formatDatePt(closing)}. ${due?`Vencimento: ${formatDatePt(due)}.`:'Cadastre o vencimento desta fatura em Gestão de Cartões de Crédito.'}`;
+  const billing=resolveCardBillingDetails(purchaseDate,card.name,card.id,preferredPeriod);
+  if(!billing){
+    $('entryCardDueDate').value='';
+    $('entryCardDueHint').textContent='Não foi encontrado um vencimento cadastrado posterior à data da compra. Cadastre o vencimento e, quando aplicável, o fechamento da fatura em Gestão de Cartões de Crédito.';
+    return;
+  }
+  const due=billing.dueDate||'';
+  $('entryCardDueDate').value=due;
+  const closingNote=validIsoDate(billing.closingDate)?`Fechamento: ${formatDatePt(billing.closingDate)}. `:'Fechamento não cadastrado para este ciclo. ';
+  $('entryCardDueHint').textContent=`Compra direcionada para a fatura de ${entryMonthLabel(billing.period)}. ${closingNote}${due?`Vencimento: ${formatDatePt(due)}.`:'Cadastre o vencimento desta fatura em Gestão de Cartões de Crédito.'}`;
 }
 
 function renderExpenseGroupSuggestions(){
@@ -2356,7 +2409,7 @@ function renderExpenseGroupSuggestions(){
 }
 function renderDuePeriodOptions(){
   const periods=financeData.map(m=>m.period).filter(p=>/^\d{4}-\d{2}$/.test(p)).sort();
-  ['cardDuePeriod','duePeriodSelect'].forEach(id=>{const el=$(id);if(!el)return;const old=el.value;el.innerHTML=periods.map(p=>`<option value="${p}">${esc(entryMonthLabel(p))}</option>`).join('');if(periods.includes(old))el.value=old;else el.value=periods.includes('2026-11')?'2026-11':(periods.at(-1)||'');});
+  ['cardDuePeriod','duePeriodSelect'].forEach(id=>{const el=$(id);if(!el)return;const old=el.value;el.innerHTML=periods.map(p=>`<option value="${p}">${esc(entryMonthLabel(p))}</option>`).join('');const dashboardPeriod=id==='duePeriodSelect'?dashboardSelectedCompetence():'';if(dashboardPeriod&&periods.includes(dashboardPeriod))el.value=dashboardPeriod;else if(periods.includes(old))el.value=old;else el.value=periods.includes('2026-11')?'2026-11':(periods.at(-1)||'');});
   renderCardDueCardOptions();updateCardDueDateInputs();renderCardDueDateRows();
 }
 function renderCardDueCardOptions(selectedId=''){
@@ -2863,7 +2916,9 @@ function renderPaymentPeriodOptions(){
   const select=$('paymentPeriodSelect');if(!select)return;
   const old=select.value,periods=financeData.map(m=>m.period).filter(p=>/^\d{4}-(0[1-9]|1[0-2])$/.test(p||'')).sort();
   select.innerHTML=periods.map(p=>`<option value="${p}">${esc(entryMonthLabel(p))}</option>`).join('');
-  if(periods.includes(old))select.value=old;
+  const dashboardPeriod=dashboardSelectedCompetence();
+  if(dashboardPeriod&&periods.includes(dashboardPeriod))select.value=dashboardPeriod;
+  else if(periods.includes(old))select.value=old;
   else if(periods.includes('2026-11'))select.value='2026-11';
   else select.value=periods.at(-1)||'';
 }
@@ -3593,13 +3648,14 @@ function submitEntry(event){
     else if(cardChoice==='__unidentified__'&&editingEntry){cardTag='Não identificado';cardBrand='Não informada';}
     else{setEntryMessage('O cartão selecionado não existe mais no cadastro. Atualize a Gestão de Cartões.',true);return;}
     const sequenceStart=editingExistingCard?Math.max(1,Number(priorItem.installmentNumber)||1):1;
-    const resolvedBillingPeriod=resolveCardBillingPeriod(date,cardTag,cardId);
+    const billingDetails=resolveCardBillingDetails(date,cardTag,cardId,selectedPeriod);
+    const resolvedBillingPeriod=billingDetails?.period||'';
     const legacyBillingPeriod=editingExistingCard?(priorItem.planStartPeriod||installmentPeriodOffset(selectedPeriod,-(sequenceStart-1))):'';
     const baseBillingPeriod=resolvedBillingPeriod||legacyBillingPeriod;
-    if(!baseBillingPeriod){setEntryMessage(`Não foi possível identificar a fatura de ${cardTag}/${cardBrand}. Cadastre o Fechamento da Fatura em uma competência com data igual ou posterior a ${formatDatePt(date)} na Gestão de Cartões de Crédito.`,true);return;}
+    if(!baseBillingPeriod){setEntryMessage(`Não foi possível identificar o vencimento da fatura de ${cardTag}/${cardBrand} posterior a ${formatDatePt(date)}. Confira o vencimento e o fechamento cadastrados em Gestão de Cartões de Crédito.`,true);return;}
     period=installmentPeriodOffset(baseBillingPeriod,sequenceStart-1);
     m=editableMonth(period)||ensureInstallmentCompetence(period);
-    dueDate=getCardDueDate(m,cardTag,cardId)||(editingExistingCard?priorItem.dueDate||'':'');
+    dueDate=(billingDetails?.dueDate&&billingDetails.period===baseBillingPeriod?billingDetails.dueDate:getCardDueDate(m,cardTag,cardId))||(editingExistingCard?priorItem.dueDate||'':'');
     if(!dueDate&&!editingExistingCard){setEntryMessage(`A compra pertence à fatura de ${entryMonthLabel(period)}, mas o vencimento ainda não foi cadastrado. Configure o campo Vencimento dessa competência em Gestão de Cartões de Crédito.`,true);return;}
   }
   if(!EDITABLE_PERIODS.includes(period))EDITABLE_PERIODS.push(period);
